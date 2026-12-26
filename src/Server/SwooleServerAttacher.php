@@ -9,7 +9,7 @@ use EasySwoole\Rpc\Exception\RpcException;
 use EasySwoole\Rpc\Protocol\PayloadSigner;
 use EasySwoole\Rpc\Config\ProtocolConfig;
 use EasySwoole\Rpc\Config\SecurityConfig;
-use EasySwoole\Component\Process\Socket\TcpProcessConfig;
+use EasySwoole\Process\Socket\TcpProcessConfig;
 
 final class SwooleServerAttacher
 {
@@ -48,10 +48,10 @@ final class SwooleServerAttacher
         // 从这一刻起禁止再注册服务，保证 TCP 进程与 AssistWorker 使用同一份节点快照。
         $this->registry->freeze();
         try {
-            $this->assertNodeTtlIntervals();
             $nodes = $this->registry->nodes();
             // 纯客户端网关只需要发现进程，不占用 RPC TCP 端口。
             if ($nodes !== []) {
+                $this->assertNodeTtlIntervals();
                 $this->assertTcpPortNotUsedByHost($server);
             }
             $this->assertUdpAvailable();
@@ -61,14 +61,17 @@ final class SwooleServerAttacher
             if ($nodes !== []) {
                 $heartbeats = $this->attachTcpProcesses($server);
             }
-            $worker = new AssistWorker(
-                $nodes,
-                $this->nodeManager,
-                AssistWorkerConfig::fromServer($this->serverConfig, $this->discoveryConfig, $this->securityConfig),
-                $this->onRuntimeError,
-                $heartbeats,
-            );
-            $server->addProcess($worker->getProcess());
+            // 没有本机服务且未启用 UDP 时，无需挂载空闲辅助进程。
+            if ($nodes !== [] || $this->discoveryConfig->listen || $this->discoveryConfig->broadcast) {
+                $worker = new AssistWorker(
+                    $nodes,
+                    $this->nodeManager,
+                    AssistWorkerConfig::fromServer($this->serverConfig, $this->discoveryConfig, $this->securityConfig),
+                    $this->onRuntimeError,
+                    $heartbeats,
+                );
+                $server->addProcess($worker->getSwooleProcess());
+            }
             $this->status = ServerAttachStatus::ATTACHED;
         } catch (\Throwable $throwable) {
             $this->status = ServerAttachStatus::FAILED;
@@ -95,13 +98,13 @@ final class SwooleServerAttacher
         $signer = new PayloadSigner($this->securityConfig);
         for ($index = 0; $index < $processCount; $index++) {
             // 每个进程配置相同的监听地址和端口，由 AbstractTcpProcess 开启端口复用。
-            $config = new TcpProcessConfig();
+            $config = new TcpProcessConfig(
+                $this->serverConfig->listenAddress,
+                $this->serverConfig->listenPort,
+            );
             $config->setProcessName('rpc-tcp-' . $index);
             $config->setProcessGroup('rpc');
-            $config->setPipeType(TcpProcessConfig::PIPE_TYPE_NONE);
-            $config->setEnableCoroutine(true);
-            $config->setListenAddress($this->serverConfig->listenAddress);
-            $config->setListenPort($this->serverConfig->listenPort);
+            // Process 组件默认开启协程和 SO_REUSEPORT。
             $process = new RpcTcpProcess(
                 $config,
                 $index,
@@ -110,7 +113,7 @@ final class SwooleServerAttacher
                 $signer,
                 $this->handler,
             );
-            $server->addProcess($process->getProcess());
+            $server->addProcess($process->getSwooleProcess());
         }
         return $heartbeats;
     }

@@ -59,10 +59,9 @@ def main():
                 code = code.replace(
                     "$server->close($fd);",
                     r"""$workers = [];
-    foreach (\EasySwoole\Component\Process\Manager::getInstance()->getProcessTable() as $row) {
-        if (str_starts_with($row['name'], 'rpc-tcp-')) {
-            $workers[] = $row['pid'];
-        }
+    // 测试宿主只有一个业务 worker，随后挂载三个 RPC TCP 自定义进程。
+    for ($id = 1; $id <= 3; $id++) {
+        $workers[] = $server->getWorkerPid($id);
     }
     $server->send($fd, json_encode($workers) . "\n");
     $server->close($fd);""",
@@ -71,6 +70,14 @@ def main():
             if name == "gateway":
                 # A client-only gateway may use its configured RPC port as the HTTP port.
                 code = code.replace(f"listenPort: {ports['9502']}", f"listenPort: {ports['8080']}")
+                # 网关 TTL 小于默认本机心跳间隔；它只消费远端心跳，仍应正常挂载。
+                code = code.replace(
+                    "));\n$client = $rpc->client();",
+                    r"""), new \EasySwoole\Rpc\Config\RpcDependencies(
+    nodeManager: new \EasySwoole\Rpc\Utility\SwooleTableNodeManager(nodeTtlSeconds: 3),
+));
+$client = $rpc->client();""",
+                )
             (workspace / f"{name}.php").write_text(code)
 
         processes = []
@@ -125,11 +132,12 @@ def main():
                         assert payload["status"] == 2002 and payload["msg"] == message, payload
 
             def workers():
+                # 使用宿主 Swoole 的进程查询 API，不依赖组件提供全局进程表。
                 with socket.create_connection(("127.0.0.1", int(ports["9501"])), timeout=1) as connection:
                     connection.sendall(b"workers")
                     with connection.makefile("rb") as stream:
                         known = json.loads(stream.readline())
-                return {pid for pid in known if process_exists(pid)}
+                return {pid for pid in known if pid and process_exists(pid)}
 
             def process_exists(pid):
                 try:
@@ -138,22 +146,21 @@ def main():
                 except ProcessLookupError:
                     return False
 
-            initial = set()
-
             def three_workers():
-                initial.update(workers())
-                return len(initial) == 3
+                return len(workers()) == 3
 
             wait_until(three_workers)
-            exited = min(initial)
-            os.kill(exited, signal.SIGKILL)
+            for exit_signal in (signal.SIGTERM, signal.SIGKILL):
+                initial = workers()
+                exited = min(initial)
+                os.kill(exited, exit_signal)
 
-            def worker_replaced():
-                current = workers()
-                return len(current) == 3 and exited not in current and len(current & initial) == 2
+                def worker_replaced():
+                    current = workers()
+                    return len(current) == 3 and exited not in current and len(current & initial) == 2
 
-            wait_until(worker_replaced)
-            assert discovered_node(), "RPC should remain available after loss of one TCP process"
+                wait_until(worker_replaced)
+                assert discovered_node(), "RPC should remain available after loss of one TCP process"
 
             active = workers()
             supervisors = {
@@ -171,12 +178,12 @@ def main():
                 for pid in supervisors:
                     os.kill(pid, signal.SIGCONT)
             wait_until(discovered_node)
-            print("PASS: TCP pool tolerates one exit, withdraws when empty and republishes after respawn")
+            print("PASS: TCP pool survives SIGTERM/SIGKILL, withdraws when empty and republishes after respawn")
 
             provider.terminate()
             provider.wait(timeout=4)
-            # The default TTL is 15 seconds, so this requires the UDP offline message.
-            wait_until(no_node)
+            # 网关 TTL 为 3 秒，一秒内下线需依靠 UDP 通知。
+            wait_until(no_node, timeout=1)
             print("PASS: HTTP gateway discovers and removes the RPC node via UDP")
             print("PASS: invalid split TCP header closes the connection before the body")
         finally:

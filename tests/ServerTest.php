@@ -3,7 +3,7 @@
 namespace EasySwoole\Rpc\Tests;
 
 use EasySwoole\Rpc\Config\SecurityConfig;
-use EasySwoole\Component\Process\AbstractProcess;
+use EasySwoole\Process\AbstractProcess;
 use EasySwoole\Rpc\AbstractInterface\AbstractService;
 use EasySwoole\Rpc\AbstractInterface\AbstractServiceModule;
 use EasySwoole\Rpc\Attribute\RpcAction;
@@ -135,7 +135,7 @@ final class ServerTest extends TestCase
         $worker = new AssistWorker([], $manager);
 
         self::assertInstanceOf(AbstractProcess::class, $worker);
-        self::assertSame('rpc-assist-worker', $worker->getProcessName());
+        self::assertSame('rpc-assist-worker', $worker->getConfig()->getProcessName());
     }
 
     public function testAssistWorkerProcessNameContainsNodeName(): void
@@ -146,7 +146,7 @@ final class ServerTest extends TestCase
             new AssistWorkerConfig(nodeName: 'user-rpc-1'),
         );
 
-        self::assertSame('rpc-assist-worker.user-rpc-1', $worker->getProcessName());
+        self::assertSame('rpc-assist-worker.user-rpc-1', $worker->getConfig()->getProcessName());
     }
 
     public function testAssistWorkerConfigCollectsServerConstraints(): void
@@ -176,19 +176,57 @@ final class ServerTest extends TestCase
         new ServerConfig(nodeId: '');
     }
 
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
+    public function testClientWithoutServicesOrDiscoveryDoesNotAttachProcesses(): void
+    {
+        $host = new class('127.0.0.1', 0) extends \Swoole\Server {
+            public int $attachedProcesses = 0;
+
+            public function addProcess(\Swoole\Process $process): int|false
+            {
+                $this->attachedProcesses++;
+                return parent::addProcess($process);
+            }
+        };
+        $server = new Server(new SwooleTableNodeManager(16, nodeTtlSeconds: 1));
+        $server->attachServer($host);
+
+        self::assertTrue($server->hasAttach());
+        self::assertSame(0, $host->attachedProcesses);
+    }
+
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
+    public function testClientOnlyGatewayDoesNotCheckLocalHeartbeatIntervals(): void
+    {
+        $server = new Server(
+            new SwooleTableNodeManager(16, nodeTtlSeconds: 1),
+            discoveryConfig: new DiscoveryConfig(broadcast: true),
+        );
+        $server->attachServer(new \Swoole\Server('127.0.0.1', 0));
+
+        self::assertTrue($server->hasAttach());
+    }
+
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
     public function testRejectsHeartbeatIntervalThatCanOutliveNodeTtl(): void
     {
         $server = new Server(
             new SwooleTableNodeManager(16, nodeTtlSeconds: 5),
             new ServerConfig(heartbeatIntervalMs: 5000),
         );
-        $attacher = (new \ReflectionProperty($server, 'attacher'))->getValue($server);
+        $server->registerService(new TestService());
+        $host = new \Swoole\Server('127.0.0.1', 0);
 
         $this->expectException(RpcException::class);
         $this->expectExceptionMessage('greater than the heartbeat interval');
-        (new \ReflectionMethod($attacher, 'assertNodeTtlIntervals'))->invoke($attacher);
+        $server->attachServer($host);
     }
 
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
     public function testRejectsBroadcastIntervalThatCanOutliveNodeTtl(): void
     {
         $server = new Server(
@@ -196,11 +234,12 @@ final class ServerTest extends TestCase
             new ServerConfig(heartbeatIntervalMs: 1000),
             new DiscoveryConfig(broadcast: true, broadcastIntervalMs: 5000),
         );
-        $attacher = (new \ReflectionProperty($server, 'attacher'))->getValue($server);
+        $server->registerService(new TestService());
+        $host = new \Swoole\Server('127.0.0.1', 0);
 
         $this->expectException(RpcException::class);
         $this->expectExceptionMessage('greater than the discovery broadcast interval');
-        (new \ReflectionMethod($attacher, 'assertNodeTtlIntervals'))->invoke($attacher);
+        $server->attachServer($host);
     }
 
     public function testRejectsRegisteredPortAndAttachesIndependentRpcProcesses(): void

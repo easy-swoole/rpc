@@ -12,9 +12,9 @@
         }
     ],
     "require": {
-        "php": ">=8.1.0",
-        "ext-swoole": ">=5.1",
-        "easyswoole/component": "^2.5"
+        "php": "^8.2",
+        "ext-swoole": ">=6.2.0",
+        "easyswoole/process": "^1.0.3"
     },
     "require-dev": {
         "easyswoole/swoole-ide-helper": "^1.1",

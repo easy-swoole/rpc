@@ -69,8 +69,8 @@ flowchart TD
 
 ## 环境要求
 
-- PHP >= 8.1
-- Swoole >= 5.1
+- PHP >= 8.2
+- Swoole >= 6.2.0
 
 ```bash
 composer require easyswoole/rpc:^6.0
@@ -497,7 +497,7 @@ $server->start();
 
 Service 和 Module 的默认 `onException()` 会原样重新抛出异常：Module 未处理的异常先冒泡到 Service，Service 仍未处理时继续进入 Server 全局 `onException`，避免开发阶段静默丢失错误。Server 没有配置全局 `onException` 时，异常会直接交还调用层，不会被框架转换或吞掉；开发和部署时必须显式配置该回调。配置后，回调负责记录和告警，客户端只会收到 `ResponseStatus::SERVICE_ERROR` 和统一的 `Server error.`，不会暴露异常消息、文件和行号。线上业务如果能够明确处理异常，也可以覆写 Service 或 Module 的 `onException()`，通过 ResponseBuilder 设置响应并写入自己的日志；覆写方法正常返回即表示异常已经处理，不再通知上层。TCP 固定包头校验失败时直接关闭连接。包头通过后，包体未在截止时间内收齐时关闭连接。包体哈希、JSON 解析、请求结构或内层签名错误均返回 `ILLEGAL_PACKAGE`，消息标明原因。内层验签失败时回显原请求 UUID，无法安全提取 UUID 时响应中的 UUID 为空。
 
-有本机服务时，`attachServer()` 通过宿主的 `addProcess()` 挂载独立 TCP 进程和一个 `AssistWorker`。TCP 进程默认三个，通过 `SO_REUSEPORT` 共用一个地址和端口，需要部署系统支持该选项。宿主负责进程启停，TCP 进程自行接收连接和执行 Action。有本机服务且宿主已占用 RPC 端口时，挂载会抛出异常。只调用远端服务的网关只启动 `AssistWorker`。
+有本机服务时，`attachServer()` 通过宿主的 `addProcess()` 挂载独立 TCP 进程和一个 `AssistWorker`。TCP 进程默认三个，通过 `SO_REUSEPORT` 共用一个地址和端口，需要部署系统支持该选项。宿主负责进程启停，TCP 进程自行接收连接和执行 Action。有本机服务且宿主已占用 RPC 端口时，挂载会抛出异常。只调用远端服务且启用了 UDP 的网关只启动 `AssistWorker`。没有本机服务且未启用 UDP 时，挂载不创建自定义进程。
 
 TCP 短连接在请求结束后关闭。客户端提前断开时，回包失败不会触发运行错误回调。
 
@@ -772,7 +772,7 @@ $server->start();
 $nodeManager = new SwooleTableNodeManager(nodeTtlSeconds: 30);
 ```
 
-NodeManager 如果存在确定的 TTL，应覆写 `nodeTtlSeconds(): ?int` 返回秒数。`attachServer()` 会要求 TTL 严格大于本机 `heartbeatIntervalMs`，开启 UDP 广播时还必须严格大于 `broadcastIntervalMs`，避免正常节点在下一次刷新前就过期。无法提供固定 TTL 的外部注册中心可以返回 `null`，由其实现自行保证约束。生产环境建议让 TTL 至少达到刷新周期的 2～3 倍，为调度延迟和短暂网络抖动保留余量。
+NodeManager 如果存在确定的 TTL，应覆写 `nodeTtlSeconds(): ?int` 返回秒数。注册了本机服务时，`attachServer()` 会要求 TTL 严格大于本机 `heartbeatIntervalMs`，开启 UDP 广播时还必须严格大于 `broadcastIntervalMs`，避免正常节点在下一次刷新前就过期。无法提供固定 TTL 的外部注册中心可以返回 `null`，由其实现自行保证约束。生产环境建议让 TTL 至少达到刷新周期的 2～3 倍，为调度延迟和短暂网络抖动保留余量。
 
 默认 Table 的 `service` 字段为 64 字节，完整节点 JSON 字段为 4096 字节，对应公开常量 `SERVICE_COLUMN_BYTES` 和 `NODE_COLUMN_BYTES`。写入内容超过字段容量或 JSON 编码失败时，`online()`、`heartbeat()` 返回 `false`，不会写入可能被截断的数据。`false` 是 NodeManager 明确约定的失败结果，不会转换成异常；服务端后台任务可以通过 `onRuntimeError` 记录并继续后续周期。读取时发现损坏记录会将其删除并跳过，不会阻断同一服务下其他健康节点。如果传入自行创建的 `Swoole\Table`，必须使用相同的字段名称、类型和容量。
 
@@ -800,9 +800,9 @@ $rpc = new Rpc(config: new RpcConfig(
 $rpc->server()->attachServer($gatewayServer);
 ```
 
-`AssistWorker` 继承自 `EasySwoole\Component\Process\AbstractProcess`。节点名、心跳周期、UDP 与安全设置由只读的 `AssistWorkerConfig` 统一约束；NodeManager 作为运行依赖单独传入。服务端 `onRuntimeError` 在 attach 时传入 AssistWorker，不会与客户端错误回调混用。进程名称会拼接 `nodeName`，例如 `rpc-assist-worker.user-rpc-1`；`nodeName` 为空时保持为 `rpc-assist-worker`。本机心跳和 UDP 广播使用不同的定时器；关闭 UDP 时不会创建 Socket 或 UDP 定时器。
+自定义进程使用 `easyswoole/process:^1.0.3`。`RpcTcpProcess` 通过 `onListenReady()` 在端口就绪后发布内部心跳，关闭时停止心跳并关闭监听。`AssistWorker` 继承自 `EasySwoole\Process\AbstractProcess`，自行创建和清理 RPC 定时器。节点名、心跳周期、UDP 与安全设置由只读的 `AssistWorkerConfig` 统一约束；NodeManager 作为运行依赖单独传入。服务端 `onRuntimeError` 在 attach 时传入 AssistWorker，不会与客户端错误回调混用。进程名称会拼接 `nodeName`，例如 `rpc-assist-worker.user-rpc-1`；`nodeName` 为空时保持为 `rpc-assist-worker`。本机心跳和 UDP 广播使用不同的定时器；关闭 UDP 时不会创建 Socket 或 UDP 定时器。
 
-没有节点广播时，UDP `recvfrom()` 会以协程方式正常等待，不会被视为错误。外部链路或网卡短暂中断通常同样不会破坏已经绑定的 UDP Socket。只有首次创建或 bind 失败时，AssistWorker 才会记录 `onRuntimeError`，并按照 `socketRetryIntervalMs`（默认 5000 毫秒）低频尝试创建 Socket；本地节点心跳不受影响。`recvfrom()` 明确返回 `false` 通常意味着进程或 Socket 正在关闭，接收循环会直接结束，不做无意义的重建；正常关停时也不会记录错误。
+没有节点广播时，UDP `recvfrom()` 会以协程方式正常等待，不会被视为错误。外部链路或网卡短暂中断通常同样不会破坏已经绑定的 UDP Socket。只有首次创建或 bind 失败时，AssistWorker 才会记录 `onRuntimeError`，并按照 `socketRetryIntervalMs`（默认 5000 毫秒）低频尝试创建 Socket；本地节点心跳不受影响。`recvfrom()` 单次返回 `false` 时，接收协程等待 10 毫秒后继续读取。正常关停时会停止定时器、发送下线通知并关闭 Socket，让接收循环退出。
 
 ## 6. 服务节点生命周期
 
@@ -1092,7 +1092,7 @@ RPC TCP 进程在连接协程内读取整帧。宿主的业务 worker 和 `dispa
 - UDP 服务发现默认关闭。只应在可信内网中开启；跨公网或复杂网络环境优先使用 Redis、Etcd、Consul 等集中式注册中心。
 - 自定义 NodeManager 必须支持 fork、多进程并发和网络恢复。暂时性运行失败返回 `false`，配置或调用方式错误才抛异常。
 - AssistWorker 正常退出时会广播下线并删除本机节点；进程崩溃或广播丢失时，由 NodeManager 的 TTL 最终清理节点。
-- NodeManager 提供固定 TTL 时，TTL 必须大于心跳周期以及已启用的 UDP 广播周期；建议保留 2～3 倍余量。
+- 提供本机服务且 NodeManager 提供固定 TTL 时，TTL 必须大于心跳周期以及已启用的 UDP 广播周期；建议保留 2～3 倍余量。
 - `SwooleTableNodeManager` 只适合同一个 Swoole Server 派生出的本机进程共享。两个独立启动的 PHP/Swoole 实例不会共享同一张 Table，必须通过 UDP 或外部注册中心交换节点。
 
 ## 12. 常见问题

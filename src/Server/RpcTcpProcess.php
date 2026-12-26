@@ -2,8 +2,8 @@
 
 namespace EasySwoole\Rpc\Server;
 
-use EasySwoole\Component\Process\Socket\AbstractTcpProcess;
-use EasySwoole\Component\Process\Socket\TcpProcessConfig;
+use EasySwoole\Process\Socket\AbstractTcpProcess;
+use EasySwoole\Process\Socket\TcpProcessConfig;
 use EasySwoole\Rpc\Config\ProtocolConfig;
 use EasySwoole\Rpc\Protocol\PayloadSigner;
 use EasySwoole\Rpc\Protocol\Protocol;
@@ -14,6 +14,8 @@ use Swoole\Timer;
 /** @internal */
 final class RpcTcpProcess extends AbstractTcpProcess
 {
+    private ?int $heartbeatTimerId = null;
+
     public function __construct(
         TcpProcessConfig $config,
         private readonly int $index,
@@ -25,28 +27,19 @@ final class RpcTcpProcess extends AbstractTcpProcess
         parent::__construct($config);
     }
 
-    public function run($arg): void
+    protected function onListenReady(): void
     {
-        $timer = Timer::tick(TcpProcessHeartbeats::INTERVAL_MS, function (): void {
-            // 父类只在 bind 和 listen 成功后设置 socketServer。
-            if (!$this->isShutDown && isset($this->socketServer)) {
-                $this->heartbeats->refresh($this->index);
-            }
-        });
-        try {
-            parent::run($arg);
-        } finally {
-            Timer::clear($timer);
-            $this->heartbeats->remove($this->index);
-        }
+        // 新进程组件在 listen 成功后调用此钩子，首条心跳即表示端口已经可用。
+        $this->heartbeats->refresh($this->index);
+        $this->heartbeatTimerId = Timer::tick(
+            TcpProcessHeartbeats::INTERVAL_MS,
+            fn () => $this->heartbeats->refresh($this->index),
+        );
     }
 
-    public function onAccept(Socket $socket): void
+    protected function onAccept(Socket $socket): void
     {
         try {
-            if ($this->isShutDown) {
-                return;
-            }
             // 包头和包体共享一个读包期限，验签通过后才开始读包体。
             $deadline = hrtime(true) + $this->protocolConfig->requestReadTimeoutMs * 1_000_000;
             $header = $this->read($socket, RequestFrame::HEADER_BYTES, $deadline);
@@ -78,7 +71,12 @@ final class RpcTcpProcess extends AbstractTcpProcess
 
     protected function onShutDown(): void
     {
+        if ($this->heartbeatTimerId !== null) {
+            Timer::clear($this->heartbeatTimerId);
+            $this->heartbeatTimerId = null;
+        }
         $this->heartbeats->remove($this->index);
+        // 父类关闭监听 socket，唤醒正在等待 accept() 的协程。
         parent::onShutDown();
     }
 

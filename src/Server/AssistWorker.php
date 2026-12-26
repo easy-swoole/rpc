@@ -3,15 +3,17 @@
 namespace EasySwoole\Rpc\Server;
 
 use EasySwoole\Rpc\Config\SecurityConfig;
-use EasySwoole\Component\Process\AbstractProcess;
-use EasySwoole\Component\Process\Config as ProcessConfig;
+use EasySwoole\Process\AbstractProcess;
+use EasySwoole\Process\ProcessConfig;
 use EasySwoole\Rpc\AbstractInterface\AbstractNodeManager;
 use Swoole\Coroutine\Socket;
+use Swoole\Timer;
 
 final class AssistWorker extends AbstractProcess
 {
     private mixed $onRuntimeError;
     private ?Socket $socket = null;
+    private ?int $availabilityTimerId = null;
     private ?int $heartbeatTimerId = null;
     private ?int $discoveryTimerId = null;
     private ?int $udpRetryTimerId = null;
@@ -35,26 +37,28 @@ final class AssistWorker extends AbstractProcess
         }
         $processConfig->setProcessName($processName);
         $processConfig->setProcessGroup('rpc');
-        $processConfig->setPipeType(ProcessConfig::PIPE_TYPE_NONE);
-        $processConfig->setEnableCoroutine(true);
+        // ProcessConfig 默认启用协程，不建立进程管道。
         parent::__construct($processConfig);
     }
 
-    protected function run($arg): void
+    protected function run(mixed $arg): void
     {
-        // TCP 子进程可能尚未开始监听，先检查共享表，再定期检查上下线变化。
-        $this->refreshAvailability();
-        if ($this->tcpHeartbeats !== null) {
-            $this->addTick(TcpProcessHeartbeats::INTERVAL_MS, fn () => $this->refreshAvailability());
+        // 纯客户端只接收远端节点，不启动本机服务续约任务。
+        if ($this->serviceNodes !== []) {
+            // TCP 子进程可能尚未开始监听，先检查共享表，再定期检查上下线变化。
+            $this->refreshAvailability();
+            if ($this->tcpHeartbeats !== null) {
+                $this->availabilityTimerId = Timer::tick(TcpProcessHeartbeats::INTERVAL_MS, fn () => $this->refreshAvailability());
+            }
+            $this->heartbeatTimerId = Timer::tick(
+                $this->config->heartbeatIntervalMs,
+                function (): void {
+                    if ($this->published && $this->tcpAvailable()) {
+                        $this->heartbeatServices();
+                    }
+                },
+            );
         }
-        $this->heartbeatTimerId = $this->addTick(
-            $this->config->heartbeatIntervalMs,
-            function (): void {
-                if ($this->published && $this->tcpAvailable()) {
-                    $this->heartbeatServices();
-                }
-            },
-        );
 
         if ($this->config->discovery->listen || $this->config->discovery->broadcast) {
             $this->startDiscoveryLifecycle();
@@ -64,10 +68,15 @@ final class AssistWorker extends AbstractProcess
     protected function onShutDown(): void
     {
         $this->shuttingDown = true;
+        // 新进程基类只清理自身的资源，RPC 创建的定时器由 RPC 负责释放。
+        if ($this->availabilityTimerId !== null) {
+            Timer::clear($this->availabilityTimerId);
+            $this->availabilityTimerId = null;
+        }
         // 先通知其他实例下线，再删除本机记录；收不到广播时仍由 NodeManager TTL 兜底。
         $this->withdrawServices();
         if ($this->heartbeatTimerId !== null) {
-            $this->clearTick($this->heartbeatTimerId);
+            Timer::clear($this->heartbeatTimerId);
             $this->heartbeatTimerId = null;
         }
         $this->cancelDiscoveryRetry();
@@ -133,7 +142,7 @@ final class AssistWorker extends AbstractProcess
         $this->cancelDiscoveryRetry();
         if ($this->config->discovery->broadcast) {
             $this->broadcast();
-            $this->discoveryTimerId = $this->addTick(
+            $this->discoveryTimerId = Timer::tick(
                 $this->config->discovery->broadcastIntervalMs,
                 fn () => $this->broadcast(),
             );
@@ -148,7 +157,7 @@ final class AssistWorker extends AbstractProcess
         if ($this->shuttingDown || $this->udpRetryTimerId !== null) {
             return;
         }
-        $this->udpRetryTimerId = $this->addTick(
+        $this->udpRetryTimerId = Timer::tick(
             $this->config->discovery->socketRetryIntervalMs,
             fn () => $this->startDiscoveryLifecycle(),
         );
@@ -318,7 +327,7 @@ final class AssistWorker extends AbstractProcess
         if ($this->udpRetryTimerId === null) {
             return;
         }
-        $this->clearTick($this->udpRetryTimerId);
+        Timer::clear($this->udpRetryTimerId);
         $this->udpRetryTimerId = null;
     }
 
@@ -326,7 +335,7 @@ final class AssistWorker extends AbstractProcess
     {
         $this->running = false;
         if ($this->discoveryTimerId !== null) {
-            $this->clearTick($this->discoveryTimerId);
+            Timer::clear($this->discoveryTimerId);
             $this->discoveryTimerId = null;
         }
         $this->socket?->close();
