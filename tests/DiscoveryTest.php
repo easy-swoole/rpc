@@ -6,7 +6,7 @@ use EasySwoole\Rpc\Config\SecurityConfig;
 use EasySwoole\Rpc\Exception\RpcException;
 use EasySwoole\Rpc\AbstractInterface\AbstractNodeManager;
 use EasySwoole\Rpc\Server\AssistWorker;
-use EasySwoole\Rpc\Server\AssistWorkerConfig;
+use EasySwoole\Rpc\Server\TcpProcessHeartbeats;
 use EasySwoole\Rpc\Config\DiscoveryConfig;
 use EasySwoole\Rpc\Server\DiscoveryMessage;
 use EasySwoole\Rpc\Server\ServiceNode;
@@ -50,9 +50,7 @@ final class DiscoveryTest extends TestCase
         $worker = new AssistWorker(
             ['Test' => $node],
             $manager,
-            new AssistWorkerConfig(
-                discovery: new DiscoveryConfig(listen: false, broadcast: false),
-            ),
+            discoveryConfig: new DiscoveryConfig(listen: false, broadcast: false),
         );
 
         (new \ReflectionMethod($worker, 'onlineServices'))->invoke($worker);
@@ -62,6 +60,37 @@ final class DiscoveryTest extends TestCase
         self::assertSame(1, $manager->onlineCalls);
         self::assertSame(1, $manager->heartbeatCalls);
         self::assertSame(1, $manager->offlineCalls);
+    }
+
+    public function testLocalNodeIsNotPublishedWithoutTcpHeartbeatTable(): void
+    {
+        $manager = new SwooleTableNodeManager(16);
+        $node = new ServiceNode('Test', nodeId: 'local-node');
+        $worker = new AssistWorker(['Test' => $node], $manager);
+
+        (new \ReflectionMethod($worker, 'refreshAvailability'))->invoke($worker);
+
+        self::assertSame([], $manager->getNodes('Test'));
+    }
+
+    public function testLocalNodeFollowsTcpProcessAvailability(): void
+    {
+        $manager = new SwooleTableNodeManager(16);
+        $node = new ServiceNode('Test', nodeId: 'local-node');
+        $heartbeats = new TcpProcessHeartbeats(1);
+        $worker = new AssistWorker(['Test' => $node], $manager, tcpHeartbeats: $heartbeats);
+        $refresh = new \ReflectionMethod($worker, 'refreshAvailability');
+
+        $refresh->invoke($worker);
+        self::assertSame([], $manager->getNodes('Test'));
+
+        $heartbeats->refresh(0);
+        $refresh->invoke($worker);
+        self::assertCount(1, $manager->getNodes('Test'));
+
+        $heartbeats->remove(0);
+        $refresh->invoke($worker);
+        self::assertSame([], $manager->getNodes('Test'));
     }
 
     public function testSignedHeartbeatRegistersNodeAndOfflineRemovesIt(): void
@@ -84,9 +113,7 @@ final class DiscoveryTest extends TestCase
         $process = new AssistWorker(
             ['Test' => $node],
             $manager,
-            new AssistWorkerConfig(
-                discovery: new DiscoveryConfig(listen: false, broadcast: false),
-            ),
+            discoveryConfig: new DiscoveryConfig(listen: false, broadcast: false),
         );
 
         (new \ReflectionMethod($process, 'onShutDown'))->invoke($process);
@@ -110,8 +137,7 @@ final class DiscoveryTest extends TestCase
         $worker = new AssistWorker(
             ['Test' => $node],
             $manager,
-            new AssistWorkerConfig(),
-            $onRuntimeError,
+            onRuntimeError: $onRuntimeError,
         );
 
         (new \ReflectionMethod($worker, 'onlineServices'))->invoke($worker);
@@ -134,7 +160,7 @@ final class DiscoveryTest extends TestCase
         $onRuntimeError = function (string $message) use (&$reported): void {
             $reported = $message;
         };
-        $worker = new AssistWorker([], $manager, new AssistWorkerConfig(), $onRuntimeError);
+        $worker = new AssistWorker([], $manager, onRuntimeError: $onRuntimeError);
 
         (new \ReflectionMethod($worker, 'handleDiscoveredNode'))
             ->invoke($worker, DiscoveryMessage::HEARTBEAT, $node);
@@ -158,8 +184,7 @@ final class DiscoveryTest extends TestCase
         $worker = new AssistWorker(
             ['Test' => $node],
             $manager,
-            new AssistWorkerConfig(),
-            $onRuntimeError,
+            onRuntimeError: $onRuntimeError,
         );
 
         (new \ReflectionMethod($worker, 'onlineServices'))->invoke($worker);

@@ -3,6 +3,8 @@
 namespace EasySwoole\Rpc\Server;
 
 use EasySwoole\Rpc\Config\SecurityConfig;
+use EasySwoole\Rpc\Config\ServerConfig;
+use EasySwoole\Rpc\Config\DiscoveryConfig;
 use EasySwoole\Process\AbstractProcess;
 use EasySwoole\Process\ProcessConfig;
 use EasySwoole\Rpc\AbstractInterface\AbstractNodeManager;
@@ -25,14 +27,16 @@ final class AssistWorker extends AbstractProcess
     public function __construct(
         private readonly array $serviceNodes,
         private readonly AbstractNodeManager $nodeManager,
-        private readonly AssistWorkerConfig $config = new AssistWorkerConfig(),
+        private readonly ServerConfig $serverConfig = new ServerConfig(),
+        private readonly DiscoveryConfig $discoveryConfig = new DiscoveryConfig(),
+        private readonly SecurityConfig $securityConfig = new SecurityConfig(),
         ?callable $onRuntimeError = null,
         private readonly ?TcpProcessHeartbeats $tcpHeartbeats = null,
     ) {
         $this->onRuntimeError = $onRuntimeError;
         $processConfig = new ProcessConfig();
         $processName = 'rpc-assist-worker';
-        if (($nodeName = trim($this->config->nodeName)) !== '') {
+        if (($nodeName = trim($this->serverConfig->nodeName)) !== '') {
             $processName .= '.' . $nodeName;
         }
         $processConfig->setProcessName($processName);
@@ -51,7 +55,7 @@ final class AssistWorker extends AbstractProcess
                 $this->availabilityTimerId = Timer::tick(TcpProcessHeartbeats::INTERVAL_MS, fn () => $this->refreshAvailability());
             }
             $this->heartbeatTimerId = Timer::tick(
-                $this->config->heartbeatIntervalMs,
+                $this->serverConfig->heartbeatIntervalMs,
                 function (): void {
                     if ($this->published && $this->tcpAvailable()) {
                         $this->heartbeatServices();
@@ -60,7 +64,7 @@ final class AssistWorker extends AbstractProcess
             );
         }
 
-        if ($this->config->discovery->listen || $this->config->discovery->broadcast) {
+        if ($this->discoveryConfig->listen || $this->discoveryConfig->broadcast) {
             $this->startDiscoveryLifecycle();
         }
     }
@@ -105,19 +109,19 @@ final class AssistWorker extends AbstractProcess
             $this->socket = null;
             return false;
         }
-        if ($this->config->discovery->broadcast
+        if ($this->discoveryConfig->broadcast
             && !$this->socket->setOption(SOL_SOCKET, SO_BROADCAST, true)) {
             $this->report($this->socket->errMsg ?: 'Unable to enable RPC UDP broadcast.');
             $this->socket->close();
             $this->socket = null;
             return false;
         }
-        if ($this->config->discovery->listen
-            && !$this->socket->bind($this->config->discovery->listenAddress, $this->config->discovery->listenPort)) {
+        if ($this->discoveryConfig->listen
+            && !$this->socket->bind($this->discoveryConfig->listenAddress, $this->discoveryConfig->listenPort)) {
             $this->report(sprintf(
                 'RPC discovery UDP listen failed on %s:%d: %s',
-                $this->config->discovery->listenAddress,
-                $this->config->discovery->listenPort,
+                $this->discoveryConfig->listenAddress,
+                $this->discoveryConfig->listenPort,
                 $this->socket->errMsg ?: 'unknown socket error',
             ));
             $this->socket->close();
@@ -140,14 +144,14 @@ final class AssistWorker extends AbstractProcess
             return;
         }
         $this->cancelDiscoveryRetry();
-        if ($this->config->discovery->broadcast) {
+        if ($this->discoveryConfig->broadcast) {
             $this->broadcast();
             $this->discoveryTimerId = Timer::tick(
-                $this->config->discovery->broadcastIntervalMs,
+                $this->discoveryConfig->broadcastIntervalMs,
                 fn () => $this->broadcast(),
             );
         }
-        if ($this->config->discovery->listen) {
+        if ($this->discoveryConfig->listen) {
             \Swoole\Coroutine::create(fn () => $this->receiveDiscoveryPackets());
         }
     }
@@ -158,7 +162,7 @@ final class AssistWorker extends AbstractProcess
             return;
         }
         $this->udpRetryTimerId = Timer::tick(
-            $this->config->discovery->socketRetryIntervalMs,
+            $this->discoveryConfig->socketRetryIntervalMs,
             fn () => $this->startDiscoveryLifecycle(),
         );
     }
@@ -178,7 +182,7 @@ final class AssistWorker extends AbstractProcess
             }
             if (is_string($packet) && $packet !== '') {
                 try {
-                    [$action, $node] = DiscoveryMessage::decode($packet, $this->config->security);
+                    [$action, $node] = DiscoveryMessage::decode($packet, $this->securityConfig);
                 } catch (\Throwable) {
                     // 非法或签名不可信的 UDP 数据直接忽略，避免外部垃圾包污染运行错误日志。
                     continue;
@@ -190,7 +194,7 @@ final class AssistWorker extends AbstractProcess
 
     private function broadcast(string $action = DiscoveryMessage::HEARTBEAT): void
     {
-        if (!$this->config->discovery->broadcast || $this->socket === null) {
+        if (!$this->discoveryConfig->broadcast || $this->socket === null) {
             return;
         }
         if ($action === DiscoveryMessage::HEARTBEAT && (!$this->published || !$this->tcpAvailable())) {
@@ -198,7 +202,7 @@ final class AssistWorker extends AbstractProcess
         }
         foreach ($this->serviceNodes as $node) {
             try {
-                $packet = DiscoveryMessage::encode($action, $node, $this->config->security);
+                $packet = DiscoveryMessage::encode($action, $node, $this->securityConfig);
             } catch (\Throwable $throwable) {
                 $this->report(sprintf(
                     'RPC discovery packet encoding failed for service "%s", node "%s": %s',
@@ -208,7 +212,7 @@ final class AssistWorker extends AbstractProcess
                 ));
                 continue;
             }
-            foreach ($this->config->discovery->broadcastTargets() as [$host, $port]) {
+            foreach ($this->discoveryConfig->broadcastTargets() as [$host, $port]) {
                 if (!$this->socket->sendto($host, $port, $packet)) {
                     $this->report(sprintf(
                         'RPC discovery broadcast failed for service "%s" node "%s" to %s:%d: %s',
@@ -225,7 +229,8 @@ final class AssistWorker extends AbstractProcess
 
     private function tcpAvailable(): bool
     {
-        return $this->tcpHeartbeats === null || $this->tcpHeartbeats->hasLiveProcess();
+        // 只有 TCP 进程成功监听并持续刷新心跳，本机节点才可发布。
+        return $this->tcpHeartbeats?->hasLiveProcess() ?? false;
     }
 
     private function refreshAvailability(): void

@@ -2,6 +2,7 @@
 
 namespace EasySwoole\Rpc;
 
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Rpc\Config\RpcConfig;
 use EasySwoole\Rpc\Config\RpcDependencies;
 use EasySwoole\Rpc\Client\Client;
@@ -33,6 +34,12 @@ class Rpc
             $this->config->getSecurity(),
             $this->config->getProtocol(),
         );
+    }
+
+    public function attachRegistry(ProcessRegistry $registry): self
+    {
+        $this->server->attachRegistry($registry);
+        return $this;
     }
 
     public function getNodeManager(): AbstractNodeManager

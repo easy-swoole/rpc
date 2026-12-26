@@ -57,11 +57,26 @@ def main():
             if name == "server":
                 code = code.replace("$server->start();", "$server->set(['worker_num' => 1, 'dispatch_mode' => 1]);\n$server->start();")
                 code = code.replace(
+                    "static function (Server $server, int $fd): void {",
+                    "static function (Server $server, int $fd) use ($registry): void {",
+                )
+                code = code.replace(
+                    "$server = new Server(",
+                    "$registry = new ProcessRegistry();\n$rpc->attachRegistry($registry);\n$server = new Server(",
+                    1,
+                )
+                # 将登记移到回调定义前，以便诊断回调捕获调用方注册表。
+                code = code.replace(
+                    "$registry = new ProcessRegistry();\n$rpc->attachRegistry($registry);\n$registry->attachToServer($server);",
+                    "$registry->attachToServer($server);",
+                )
+                code = code.replace(
                     "$server->close($fd);",
                     r"""$workers = [];
-    // 测试宿主只有一个业务 worker，随后挂载三个 RPC TCP 自定义进程。
-    for ($id = 1; $id <= 3; $id++) {
-        $workers[] = $server->getWorkerPid($id);
+    foreach ($registry->getProcessInfoList() as $info) {
+        if (str_starts_with($info['processName'], 'rpc-tcp-') && $info['shutdownAt'] === null) {
+            $workers[] = $info['pid'];
+        }
     }
     $server->send($fd, json_encode($workers) . "\n");
     $server->close($fd);""",
@@ -70,7 +85,7 @@ def main():
             if name == "gateway":
                 # A client-only gateway may use its configured RPC port as the HTTP port.
                 code = code.replace(f"listenPort: {ports['9502']}", f"listenPort: {ports['8080']}")
-                # 网关 TTL 小于默认本机心跳间隔；它只消费远端心跳，仍应正常挂载。
+                # 网关 TTL 小于默认本机心跳间隔；它只消费远端心跳，仍应正常登记。
                 code = code.replace(
                     "));\n$client = $rpc->client();",
                     r"""), new \EasySwoole\Rpc\Config\RpcDependencies(
@@ -132,7 +147,7 @@ $client = $rpc->client();""",
                         assert payload["status"] == 2002 and payload["msg"] == message, payload
 
             def workers():
-                # 使用宿主 Swoole 的进程查询 API，不依赖组件提供全局进程表。
+                # 查询调用方 ProcessRegistry 中的 PID，登记表由当前子进程持续更新。
                 with socket.create_connection(("127.0.0.1", int(ports["9501"])), timeout=1) as connection:
                     connection.sendall(b"workers")
                     with connection.makefile("rb") as stream:

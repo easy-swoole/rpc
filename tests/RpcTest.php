@@ -2,7 +2,11 @@
 
 namespace EasySwoole\Rpc\Tests;
 
+use EasySwoole\Process\AbstractProcess;
+use EasySwoole\Process\ProcessConfig;
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Rpc\Rpc;
+use EasySwoole\Rpc\Tests\Fixtures\TestService;
 use EasySwoole\Rpc\Config\RpcConfig;
 use EasySwoole\Rpc\Config\RpcDependencies;
 use EasySwoole\Rpc\Config\DiscoveryConfig;
@@ -108,14 +112,35 @@ final class RpcTest extends TestCase
         new DiscoveryConfig(listen: true, socketRetryIntervalMs: 0);
     }
 
+    public function testAttachesToCallerRegistryAlongsideOtherProcesses(): void
+    {
+        $registry = new ProcessRegistry();
+        $other = new class((new ProcessConfig('other-process'))->setProcessName('other-process')->setProcessGroup('test')) extends AbstractProcess {
+            protected function run(mixed $arg): void {}
+        };
+        $registry->addProcess($other);
+        $rpc = new Rpc();
+        $rpc->server()->registerService(new TestService());
+
+        self::assertSame($rpc, $rpc->attachRegistry($registry));
+        self::assertCount(5, $registry->getProcessList());
+        self::assertSame($other, $registry->getProcess('other-process'));
+        self::assertSame([], $registry->getProcessInfoList());
+
+        // 登记 RPC 后调用方仍能继续向同一个注册表添加自己的进程。
+        $registry->addProcess(new class((new ProcessConfig('another-process'))->setProcessName('another-process')->setProcessGroup('test')) extends AbstractProcess {
+            protected function run(mixed $arg): void {}
+        });
+        self::assertCount(6, $registry->getProcessList());
+    }
+
     public function testConfiguresServerRuntimeErrorHandler(): void
     {
         $rpc = new Rpc();
         $serverHandler = static function (string $message): void {};
 
         self::assertSame($rpc->server(), $rpc->server()->setOnRuntimeError($serverHandler));
-        $attacher = (new \ReflectionProperty($rpc->server(), 'attacher'))->getValue($rpc->server());
-        self::assertSame($serverHandler, (new \ReflectionProperty($attacher, 'onRuntimeError'))->getValue($attacher));
+        self::assertSame($serverHandler, (new \ReflectionProperty($rpc->server(), 'onRuntimeError'))->getValue($rpc->server()));
         self::assertSame($rpc->client(), $rpc->client());
     }
 }

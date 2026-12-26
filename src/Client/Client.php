@@ -21,7 +21,7 @@ final class Client
         SecurityConfig $securityConfig = new SecurityConfig(),
         ProtocolConfig $protocolConfig = new ProtocolConfig(),
     ) {
-        // TCP 协议与服务端 attachServer() 固定配套，不对外暴露可替换 Transport。
+        // 客户端与 RPC TCP 进程使用同一套协议配置。
         $transport = new TcpTransport(
             new ProtocolCodec(new PayloadSigner($securityConfig)),
             $protocolConfig,

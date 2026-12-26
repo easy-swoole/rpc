@@ -12,8 +12,9 @@ RPC 让一个进程调用另一个进程里的 PHP 方法。以 `User.Profile.de
 
 ```mermaid
 flowchart TD
-    Register["提供方：注册 User 服务及 Profile 模块"] --> Attach["attachServer 挂载自定义进程"]
-    Attach --> Tcp["默认 3 个 TCP 进程共用一个监听端口"]
+    Register["提供方：注册 User 服务及 Profile 模块"] --> Attach["attachRegistry 将 RPC 进程加入调用方的 ProcessRegistry"]
+    Attach --> Manage["调用方选择 Swoole Server 或 ProcessSupervisor 托管"]
+    Manage --> Tcp["默认 3 个 TCP 进程共用一个监听端口"]
     Tcp --> Ready["进程成功监听后，按 index 刷新共享进程心跳"]
     Ready --> Health{"AssistWorker 检查：至少一个 TCP 进程存活？"}
     Health -->|是| Online["登记并续约本机节点"]
@@ -140,6 +141,7 @@ User.Profile.detail
 use App\Rpc\ProfileModule;
 use App\Rpc\UserService;
 use EasySwoole\Rpc\Rpc;
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Rpc\Config\RpcConfig;
 use EasySwoole\Rpc\Config\DiscoveryConfig;
 use EasySwoole\Rpc\Config\ServerConfig;
@@ -187,8 +189,10 @@ $server->on('receive', static function (Server $server, int $fd): void {
     $server->close($fd);
 });
 
-// attachServer 必须在 start 前调用，而且同一个 Rpc Server 只能调用一次。
-$rpc->server()->attachServer($server);
+// RPC 只登记进程，调用方负责把同一张注册表交给宿主管理。
+$registry = new ProcessRegistry();
+$rpc->attachRegistry($registry);
+$registry->attachToServer($server);
 $server->start();
 ```
 
@@ -200,7 +204,7 @@ php server.php
 
 ### 3. 启动 HTTP 网关，自动发现并调用服务
 
-下面的网关在启动前创建一个共享的 `Rpc` 实例，并把 UDP 发现辅助进程挂载到 HTTP Server。辅助进程收到心跳后，将节点写入与 HTTP worker 共享的节点表。每个 HTTP 请求使用同一个 RPC 客户端创建独立批次。
+下面的网关在启动前创建一个共享的 `Rpc` 实例，通过 `attachRegistry()` 登记 UDP 发现进程，再由调用方把注册表交给 HTTP Server 托管。辅助进程收到心跳后，将节点写入与 HTTP worker 共享的节点表。每个 HTTP 请求使用同一个 RPC 客户端创建独立批次。
 
 将以下代码保存为 `gateway.php`。它调用快速开始中的 `User.Profile.detail`。
 
@@ -212,6 +216,7 @@ use EasySwoole\Rpc\Config\RpcConfig;
 use EasySwoole\Rpc\Config\SecurityConfig;
 use EasySwoole\Rpc\Config\ServerConfig;
 use EasySwoole\Rpc\Rpc;
+use EasySwoole\Process\ProcessRegistry;
 use Swoole\Http\Request;
 use Swoole\Http\Response;
 use Swoole\Http\Server;
@@ -236,7 +241,9 @@ $server->on('request', static function (Request $request, Response $http) use ($
     $http->end($response->toJson());
 });
 
-$rpc->server()->attachServer($server);
+$registry = new ProcessRegistry();
+$rpc->attachRegistry($registry);
+$registry->attachToServer($server);
 $server->start();
 ```
 
@@ -442,7 +449,7 @@ public function detail(mixed $arg, Request $request, ResponseBuilder $response):
 
 ## 3. 启动 RPC 服务端
 
-### 挂载到 Swoole Server
+### 登记进程并选择托管方式
 
 ```php
 <?php
@@ -450,6 +457,7 @@ public function detail(mixed $arg, Request $request, ResponseBuilder $response):
 use App\Rpc\ProfileModule;
 use App\Rpc\UserService;
 use EasySwoole\Rpc\Rpc;
+use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Rpc\Config\RpcConfig;
 use EasySwoole\Rpc\Config\DiscoveryConfig;
 use EasySwoole\Rpc\Config\ServerConfig;
@@ -475,7 +483,7 @@ $rpc = new Rpc(
 
 $service = new UserService();
 $service->addModule(new ProfileModule());
-// 必须在 attachServer() 前注册；attach 开始后 Registry 将被冻结。
+// 服务定义需要在 attachRegistry() 前完成，登记进程时会冻结服务集合。
 $rpc->server()->registerService($service);
 
 $rpc->server()->setOnException(
@@ -490,40 +498,52 @@ $server = new Server('0.0.0.0', 9501, SWOOLE_PROCESS, SWOOLE_SOCK_TCP);
 $server->on('receive', static function (Server $server, int $fd): void {
     $server->close($fd);
 });
-// 传主 Server 即可，RPC listener 与 AssistWorker 会自动挂载。
-$rpc->server()->attachServer($server);
+// 调用方持有 ProcessRegistry，可继续登记其他组件的进程。
+$registry = new ProcessRegistry();
+$rpc->attachRegistry($registry);
+$registry->attachToServer($server);
 $server->start();
 ```
 
 Service 和 Module 的默认 `onException()` 会原样重新抛出异常：Module 未处理的异常先冒泡到 Service，Service 仍未处理时继续进入 Server 全局 `onException`，避免开发阶段静默丢失错误。Server 没有配置全局 `onException` 时，异常会直接交还调用层，不会被框架转换或吞掉；开发和部署时必须显式配置该回调。配置后，回调负责记录和告警，客户端只会收到 `ResponseStatus::SERVICE_ERROR` 和统一的 `Server error.`，不会暴露异常消息、文件和行号。线上业务如果能够明确处理异常，也可以覆写 Service 或 Module 的 `onException()`，通过 ResponseBuilder 设置响应并写入自己的日志；覆写方法正常返回即表示异常已经处理，不再通知上层。TCP 固定包头校验失败时直接关闭连接。包头通过后，包体未在截止时间内收齐时关闭连接。包体哈希、JSON 解析、请求结构或内层签名错误均返回 `ILLEGAL_PACKAGE`，消息标明原因。内层验签失败时回显原请求 UUID，无法安全提取 UUID 时响应中的 UUID 为空。
 
-有本机服务时，`attachServer()` 通过宿主的 `addProcess()` 挂载独立 TCP 进程和一个 `AssistWorker`。TCP 进程默认三个，通过 `SO_REUSEPORT` 共用一个地址和端口，需要部署系统支持该选项。宿主负责进程启停，TCP 进程自行接收连接和执行 Action。有本机服务且宿主已占用 RPC 端口时，挂载会抛出异常。只调用远端服务且启用了 UDP 的网关只启动 `AssistWorker`。没有本机服务且未启用 UDP 时，挂载不创建自定义进程。
+`$rpc->attachRegistry($registry)` 只向调用方提供的 `ProcessRegistry` 登记进程定义。注册了本机服务时，默认登记三个共用 TCP 端口的 `RpcTcpProcess` 和一个 `AssistWorker`。纯客户端启用 UDP 时只登记 `AssistWorker`，没有本机服务且未启用 UDP 时登记零个进程。
 
-TCP 短连接在请求结束后关闭。客户端提前断开时，回包失败不会触发运行错误回调。
+进程在调用方启动托管器后才开始运行，TCP 绑定和 UDP 监听发生在各自的子进程里。`SO_REUSEPORT` 需要部署系统支持。`AssistWorker` 只在 TCP 进程成功监听且持续存活时发布本机节点。
 
-挂载成功表示进程已交给宿主管理。TCP 进程在宿主启动后绑定端口。每个 RPC Server 只允许尝试挂载一次。
-
-| ServerAttachStatus | 含义 |
-| --- | --- |
-| `PENDING` | 尚未执行 `attachServer()`，允许注册 Service |
-| `ATTACHING` | 正在执行预检和资源提交，不允许再修改 Service |
-| `ATTACHED` | RPC 自定义进程已挂载到宿主 |
-| `FAILED` | 挂载失败；当前 RPC Server 实例不可重试，应重建 Swoole Server 和 RPC 实例 |
-
-### 挂载到已有 HTTP Server
-
-已有 HTTP Server 时，可以直接用它托管 RPC 进程：
+同一个注册表可以交给多个组件登记进程：
 
 ```php
-use Swoole\Http\Server;
+use EasySwoole\Process\ProcessRegistry;
 
-$server = new Server('0.0.0.0', 9501);
-// RPC 进程自行绑定 ServerConfig::listenPort。
-$rpc->server()->attachServer($server);
+$registry = new ProcessRegistry();
+$rpc->attachRegistry($registry);
+$task->attachRegistry($registry);
+$crontab->attachRegistry($registry);
+$registry->addProcess($bridgeProcess);
+
+// 由调用方把整张注册表交给自己的 Swoole Server。
+$registry->attachToServer($server);
 $server->start();
 ```
 
-本机服务节点的上线、心跳和下线由 `AssistWorker` 维护。
+独立命令行服务可以由调用方选择 `ProcessSupervisor` 托管已经登记的进程：
+
+```php
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Process\ProcessSupervisor;
+
+$registry = new ProcessRegistry();
+$rpc->attachRegistry($registry);
+$supervisor = new ProcessSupervisor($registry);
+$supervisor->run();
+```
+
+上面的代码要求 RPC 已注册本机服务或启用 UDP。进程重启、信号处理和停机回收策略由调用方按 Process 组件的 API 配置。同一批进程选择一种托管方式。
+
+服务定义和运行错误回调需要在 `attachRegistry()` 前配置完成。同一个 RPC 实例只向注册表登记一次。登记完成后，调用方可以继续添加其他组件的进程，然后再启动托管器。
+
+TCP 短连接在请求结束后关闭。客户端提前断开时，回包失败不会触发运行错误回调。本机节点的上线、心跳和下线由 `AssistWorker` 维护。
 
 ## 4. 客户端调用
 
@@ -631,7 +651,7 @@ $rpc = new Rpc(
 );
 ```
 
-只有 Server 提供 `onRuntimeError`。它负责 assist-worker 中无法同步抛回调用方的节点上线、心跳、下线以及 UDP 监听和广播错误，必须在 `attachServer()` 前设置。客户端始终存在明确的调用协程，因此节点管理器、节点选择器、失败策略和未预期传输异常统一进入 Client `onException`，不再提供 `onRuntimeError`。
+只有 Server 提供 `onRuntimeError`。它负责 assist-worker 中无法同步抛回调用方的节点上线、心跳、下线以及 UDP 监听和广播错误，必须在 `attachRegistry()` 前设置。客户端的节点管理器、节点选择器、失败策略和未预期传输异常统一进入 Client `onException`。
 
 ```php
 $rpc->server()->setOnRuntimeError(
@@ -642,7 +662,7 @@ $rpc->server()->setOnRuntimeError(
 );
 ```
 
-消息会直接说明节点上线、心跳、下线或 UDP 监听、广播中的具体失败位置。NodeManager 返回 `false` 只表示本次操作失败：流程不会抛异常或停止，后续心跳仍会继续尝试。自定义 NodeManager 遇到注册中心暂时断网等运行失败时也应返回 `false`，不应抛异常。配置错误、端口冲突和 `attachServer()` 失败仍直接抛出 `RpcException`。
+消息会直接说明节点上线、心跳、下线或 UDP 监听、广播中的具体失败位置。NodeManager 返回 `false` 只表示本次操作失败：流程不会抛异常或停止，后续心跳仍会继续尝试。自定义 NodeManager 遇到注册中心暂时断网等运行失败时也应返回 `false`，不应抛异常。RPC 配置和登记顺序错误直接抛出 `RpcException`。ProcessRegistry 的登记错误由 Process 组件抛出。端口绑定发生在 TCP 或发现进程启动后。
 
 自定义策略需要实现 `NodeFailurePolicyInterface`，并返回 `KEEP`、`RETRY_ANOTHER` 或 `OFFLINE`。
 
@@ -666,7 +686,7 @@ $rpc->server()->setOnRuntimeError(
 | --- | --- | --- |
 | `advertiseHost` | `127.0.0.1` | 注册给客户端连接的主机名或 IP；不能使用 `0.0.0.0` |
 | `listenAddress` | `0.0.0.0` | RPC TCP 进程的本地绑定地址 |
-| `listenPort` | `9502` | RPC TCP 监听端口；若宿主 Server 已监听该端口会拒绝挂载 |
+| `listenPort` | `9502` | RPC TCP 进程启动后绑定的端口 |
 | `advertisePort` | `null` | 客户端连接端口；为空时使用 `listenPort`，有端口映射时单独设置 |
 | `nodeId` | `null` | 可选的稳定节点唯一标识；为空时每次创建 Server 自动生成 UUID，显式配置时不能为空字符串 |
 | `nodeName` | 空字符串 | 便于日志和进程识别，不作为节点唯一身份 |
@@ -679,7 +699,7 @@ $rpc->server()->setOnRuntimeError(
 | --- | --- | --- |
 | `listen` | `false` | 是否接收其他实例的 UDP 节点广播 |
 | `listenAddress` | `0.0.0.0` | UDP 本地绑定地址 |
-| `listenPort` | `9600` | UDP 监听端口；attach 前会预检是否可用 |
+| `listenPort` | `9600` | 发现进程启动后绑定的 UDP 端口 |
 | `broadcast` | `false` | 是否定时广播本机节点 |
 | `broadcastAddresses` | `255.255.255.255:9600` | 目标地址列表，格式为 `host:port` |
 | `broadcastIntervalMs` | `5000` | 节点广播周期 |
@@ -703,7 +723,7 @@ $rpc->server()->setOnRuntimeError(
 
 ## 5. 节点心跳与 UDP 服务发现
 
-每个 RPC 实例挂载一个 `AssistWorker`。它通过 fork 前创建的共享表检查 TCP 进程，每个进程成功监听后按 index 刷新心跳。至少一个进程存活时才登记和续约本机节点，全部退出或心跳过期时摘除并发送下线通告。进程恢复监听后重新上线。正常关停时，`AssistWorker` 也会主动发下线通知。
+提供本机服务或启用 UDP 的 RPC 实例会登记一个 `AssistWorker`。它通过 fork 前创建的共享表检查 TCP 进程，每个进程成功监听后按 index 刷新心跳。至少一个进程存活时才登记和续约本机节点，全部退出或心跳过期时摘除并发送下线通告。进程恢复监听后重新上线。正常关停时，`AssistWorker` 也会主动发下线通知。
 
 `AssistWorker` 有两组职责：
 
@@ -731,12 +751,13 @@ $discoveryConfig = new DiscoveryConfig(
 );
 ```
 
-在构造 `Rpc` 时传入 UDP 服务发现配置；`attachServer()` 会自动完成端口预检和 assist-worker 挂载：
+在构造 `Rpc` 时传入 UDP 配置，将进程登记到调用方的注册表，再由调用方启动：
 
 ```php
 use EasySwoole\Rpc\Config\DiscoveryConfig;
 use EasySwoole\Rpc\Config\RpcConfig;
 use EasySwoole\Rpc\Config\SecurityConfig;
+use EasySwoole\Process\ProcessRegistry;
 
 $rpc = new Rpc(
     config: new RpcConfig(
@@ -744,7 +765,7 @@ $rpc = new Rpc(
         discovery: new DiscoveryConfig(
             listen: true,             // 接收其他实例广播的节点信息
             listenAddress: '0.0.0.0', // UDP 绑定地址
-            listenPort: 9701,         // attach 时先检测端口是否可用
+            listenPort: 9701,         // 发现进程启动后绑定此端口
             broadcast: true,          // 定时广播本机 Service 节点
             broadcastAddresses: [
                 // 填写其他 RPC 实例实际监听的 UDP 地址。
@@ -760,11 +781,13 @@ $rpc = new Rpc(
     ),
 );
 
-$rpc->server()->attachServer($server);
+$registry = new ProcessRegistry();
+$rpc->attachRegistry($registry);
+$registry->attachToServer($server);
 $server->start();
 ```
 
-当 `listen=true` 时，`attachServer()` 会先在主进程中尝试 bind UDP 地址。若端口已被其他程序占用、地址不可用或当前用户没有监听权限，会立即抛出异常，避免 assist-worker 启动后反复退出。预检成功后会立即释放探测 Socket，再由 `AssistWorker` 正式监听。
+当 `listen=true` 时，`AssistWorker` 在启动后绑定 UDP 地址。绑定失败时通过 `onRuntimeError` 报告，并按 `socketRetryIntervalMs` 重试。登记进程本身不会创建监听 Socket。
 
 节点过期判断属于 NodeManager 的职责。内置 `SwooleTableNodeManager` 默认只返回最近 15 秒内收到过心跳的节点，并在查询时移除过期记录；可通过 `nodeTtlSeconds` 调整：
 
@@ -772,7 +795,7 @@ $server->start();
 $nodeManager = new SwooleTableNodeManager(nodeTtlSeconds: 30);
 ```
 
-NodeManager 如果存在确定的 TTL，应覆写 `nodeTtlSeconds(): ?int` 返回秒数。注册了本机服务时，`attachServer()` 会要求 TTL 严格大于本机 `heartbeatIntervalMs`，开启 UDP 广播时还必须严格大于 `broadcastIntervalMs`，避免正常节点在下一次刷新前就过期。无法提供固定 TTL 的外部注册中心可以返回 `null`，由其实现自行保证约束。生产环境建议让 TTL 至少达到刷新周期的 2～3 倍，为调度延迟和短暂网络抖动保留余量。
+NodeManager 如果存在确定的 TTL，应覆写 `nodeTtlSeconds(): ?int` 返回秒数。注册了本机服务时，`attachRegistry()` 会要求 TTL 严格大于本机 `heartbeatIntervalMs`，开启 UDP 广播时还必须严格大于 `broadcastIntervalMs`，避免正常节点在下一次刷新前就过期。无法提供固定 TTL 的外部注册中心可以返回 `null`，由其实现自行保证约束。生产环境建议让 TTL 至少达到刷新周期的 2～3 倍，为调度延迟和短暂网络抖动保留余量。
 
 默认 Table 的 `service` 字段为 64 字节，完整节点 JSON 字段为 4096 字节，对应公开常量 `SERVICE_COLUMN_BYTES` 和 `NODE_COLUMN_BYTES`。写入内容超过字段容量或 JSON 编码失败时，`online()`、`heartbeat()` 返回 `false`，不会写入可能被截断的数据。`false` 是 NodeManager 明确约定的失败结果，不会转换成异常；服务端后台任务可以通过 `onRuntimeError` 记录并继续后续周期。读取时发现损坏记录会将其删除并跳过，不会阻断同一服务下其他健康节点。如果传入自行创建的 `Swoole\Table`，必须使用相同的字段名称、类型和容量。
 
@@ -797,10 +820,12 @@ $rpc = new Rpc(config: new RpcConfig(
     ),
     security: new SecurityConfig(apiKey: 'replace-with-a-shared-api-key'),
 ));
-$rpc->server()->attachServer($gatewayServer);
+$registry = new \EasySwoole\Process\ProcessRegistry();
+$rpc->attachRegistry($registry);
+$registry->attachToServer($gatewayServer);
 ```
 
-自定义进程使用 `easyswoole/process:^1.0.3`。`RpcTcpProcess` 通过 `onListenReady()` 在端口就绪后发布内部心跳，关闭时停止心跳并关闭监听。`AssistWorker` 继承自 `EasySwoole\Process\AbstractProcess`，自行创建和清理 RPC 定时器。节点名、心跳周期、UDP 与安全设置由只读的 `AssistWorkerConfig` 统一约束；NodeManager 作为运行依赖单独传入。服务端 `onRuntimeError` 在 attach 时传入 AssistWorker，不会与客户端错误回调混用。进程名称会拼接 `nodeName`，例如 `rpc-assist-worker.user-rpc-1`；`nodeName` 为空时保持为 `rpc-assist-worker`。本机心跳和 UDP 广播使用不同的定时器；关闭 UDP 时不会创建 Socket 或 UDP 定时器。
+自定义进程使用 `easyswoole/process:^1.0.3`。`RpcTcpProcess` 通过 `onListenReady()` 在端口就绪后发布内部心跳，关闭时停止心跳并关闭监听。`AssistWorker` 继承自 `EasySwoole\Process\AbstractProcess`，自行创建和清理 RPC 定时器。节点名和本机心跳周期使用已有的 `ServerConfig`，UDP 与安全设置直接使用 `DiscoveryConfig` 和 `SecurityConfig`。NodeManager 作为运行依赖单独传入。服务端 `onRuntimeError` 在登记进程时传入 AssistWorker，不会与客户端错误回调混用。进程名称会拼接 `nodeName`，例如 `rpc-assist-worker.user-rpc-1`；`nodeName` 为空时保持为 `rpc-assist-worker`。本机心跳和 UDP 广播使用不同的定时器；关闭 UDP 时不会创建 Socket 或 UDP 定时器。
 
 没有节点广播时，UDP `recvfrom()` 会以协程方式正常等待，不会被视为错误。外部链路或网卡短暂中断通常同样不会破坏已经绑定的 UDP Socket。只有首次创建或 bind 失败时，AssistWorker 才会记录 `onRuntimeError`，并按照 `socketRetryIntervalMs`（默认 5000 毫秒）低频尝试创建 Socket；本地节点心跳不受影响。`recvfrom()` 单次返回 `false` 时，接收协程等待 10 毫秒后继续读取。正常关停时会停止定时器、发送下线通知并关闭 Socket，让接收循环退出。
 
@@ -1003,7 +1028,7 @@ protected function onException(Throwable $throwable, ResponseBuilder $response):
 
 ## 10. 异常体系
 
-组件主动抛出的配置、协议、注册、挂载与客户端状态异常都继承 `EasySwoole\Rpc\Exception\RpcException`。TCP 连接失败、超时、发送失败、连接关闭和响应解码失败属于可预期的运行结果，会直接转换成带对应 `ResponseStatus` 和 `NodeHealthStatus::SUSPECT` 的 `Response`。客户端其余未预期异常统一进入 `onException`，没有配置时直接从调用协程抛出。业务 Service 和 Module 抛出的异常仍按其各自 `onException()` 约定处理，不会被强制包装成组件异常。
+RPC 主动抛出的配置、协议、登记与客户端状态异常都继承 `EasySwoole\Rpc\Exception\RpcException`。TCP 连接失败、超时、发送失败、连接关闭和响应解码失败属于可预期的运行结果，会直接转换成带对应 `ResponseStatus` 和 `NodeHealthStatus::SUSPECT` 的 `Response`。客户端其余未预期异常统一进入 `onException`，没有配置时直接从调用协程抛出。业务 Service 和 Module 抛出的异常仍按其各自 `onException()` 约定处理，不会被强制包装成组件异常。
 
 ### 应该使用哪个异常入口
 
@@ -1015,15 +1040,15 @@ protected function onException(Throwable $throwable, ResponseBuilder $response):
 | `$rpc->server()->setOnRuntimeError()` | AssistWorker、服务端 NodeManager、UDP 等运行错误 | 否，只接收简短错误消息 |
 | `$rpc->client()->setOnException()` | 客户端执行或 Action 回调异常；配置后由调用方接管，未配置则直接抛出 | 否 |
 
-配置和生命周期错误应由调用方直接捕获 `RpcException`：
+RPC 配置和登记顺序错误可以由调用方直接捕获 `RpcException`：
 
 ```php
 use EasySwoole\Rpc\Exception\RpcException;
 
 try {
-    $rpc->server()->attachServer($server);
+    $rpc->attachRegistry($registry);
 } catch (RpcException $exception) {
-    // 端口冲突、配置非法或重复 attach 时应终止启动流程。
+    // RPC 配置非法或重复登记时终止启动流程。
     error_log($exception->getMessage());
     throw $exception;
 }
@@ -1069,9 +1094,9 @@ $responseJson = $response->toJson();
 
 组件不实现协议层重放缓存。UDP 服务发现只应在调用方认可的可信内网中启用，因此不会为广播包维护 nonce 或去重状态。TCP 请求是否允许重复执行属于业务语义：支付、创建订单等写操作应由业务层使用业务单号、幂等键或持久化状态完成去重，RPC 框架不会把相同 `requestUUID` 自动判定为同一笔业务。
 
-TCP 请求使用 80 字节固定包头，依次包含版本标识、包体长度、Unix 秒时间戳、包体 SHA-256 和 HMAC-SHA256。服务端收齐包头即检查版本、长度、时间窗口和签名，拒绝时直接关闭连接。收齐包体后，再核对 SHA-256 并交给请求解码器。`ProtocolConfig::requestReadTimeoutMs` 默认 3000，从 TCP 进程接收连接起限制整帧读取时间。未配置 `apiKey` 时签名字段为全零。TCP 响应仍使用 4 字节长度头。客户端和服务端需要一起升级。
+TCP 请求使用 80 字节固定包头，依次包含版本标识、包体长度、Unix 秒时间戳、包体 SHA-256 和 HMAC-SHA256。服务端收齐包头即检查版本、长度、时间窗口和签名，拒绝时直接关闭连接。收齐包体后，再核对 SHA-256 并交给请求解码器。`ProtocolConfig::requestReadTimeoutMs` 默认 3000，从 TCP 进程接收连接起限制整帧读取时间。未配置 `apiKey` 时签名字段为全零。TCP 响应仍使用 4 字节长度头。
 
-RPC TCP 进程在连接协程内读取整帧。宿主的业务 worker 和 `dispatch_mode` 不参与该链路。
+RPC TCP 进程在连接协程内读取整帧，收包和分发均在这些进程中完成。
 
 `ProtocolConfig::maxPackageSize` 同时约束客户端和服务端的数据包大小，双方使用同一个配置即可。客户端编码后的请求帧（包含长度头）超过此限制时，会在连接前抛出 `RpcException`。服务端响应帧超限时，会尝试返回带原请求 UUID 的精简 `SERVICE_ERROR`，节点健康状态保持为 `HEALTHY`。如果上限连精简错误响应也容纳不了，服务端会抛出 `RpcException`。`DiscoveryConfig` 会在构造时校验 UDP 监听端口、广播周期和所有广播地址；开启广播时必须至少提供一个有效的 `host:port`。节点 TTL 仍属于 NodeManager 自身配置，因为不同注册中心可能使用本地时间、Redis TTL 或 Etcd lease，RPC 配置不会暗中推断它。
 
@@ -1079,11 +1104,11 @@ RPC TCP 进程在连接协程内读取整帧。宿主的业务 worker 和 `dispa
 
 - `Rpc` 不是单例。框架不会强制全局实例；调用方可以根据应用容器和进程模型自行复用。
 - 服务端必须配置 `$rpc->server()->setOnException()`；未配置时，未处理异常会直接抛给调用层，框架不会静默吞掉。
-- 所有 Service 和 Module 必须在 `attachServer()` 前注册。注册完成后 Service 会冻结，不能继续增加 Module。
+- 所有 Service 和 Module 必须在 `attachRegistry()` 前注册。注册完成后 Service 会冻结，不能继续增加 Module。
 - 需要让节点身份跨进程重启保持稳定时，应显式配置 `ServerConfig::nodeId`；不配置则每个 Server 实例生成新的 UUID。
-- `attachServer()` 只能执行一次，并且必须在 Swoole Server `start()` 前调用。挂载失败后应重建 Rpc 与 Swoole Server 实例。
+- 每个 RPC 实例调用一次 `attachRegistry()`。所有组件登记完成后，再由调用方启动注册表中的进程。
 - `listenAddress` 是本机绑定地址，`advertiseHost` 是客户端连接的主机名或 IP。不要把 `0.0.0.0`、容器内部错误地址或客户端不可达地址注册出去。
-- 宿主 Server 主端口、RPC TCP 端口和 UDP 发现端口用途不同。RPC TCP 端口若已存在于主 Server 或其他 subPort，会直接拒绝挂载。
+- 调用方为 HTTP、RPC TCP 和 UDP 发现配置各自的监听地址与端口，TCP 进程池内部共用 RPC 端口。
 - 客户端 `exec(timeout)` 必须传入大于 `0` 的有限秒数；`0`、负数、`INF` 和 `NAN` 都会被拒绝。该值约束单个 Action 包含重试在内的总耗时，而不是每个 Socket 阶段各自重新计时。
 - 开启重试前必须确认业务幂等。框架不会对 TCP 请求自动去重，订单、支付、写入等操作应使用业务幂等键。
 - `arg`、`clientArg` 和 Action 返回值必须能够被 JSON 编码。不要传递资源、闭包或递归对象。
@@ -1122,13 +1147,9 @@ RPC TCP 进程在连接协程内读取整帧。宿主的业务 worker 和 `dispa
 - 响应状态、节点健康状态或 `requestUUID` 字段类型非法；
 - 服务端没有原样回传当前请求的 `requestUUID`。
 
-### attachServer 提示端口已经注册
+### 监听端口已被占用会怎样
 
-RPC 不会复用调用方已经创建的 listener，因为无法确认该端口原有协议和回调是否准备给 RPC 使用。请修改 `ServerConfig::listenPort`，让独立 TCP 进程绑定一个空闲端口。
-
-### UDP 端口暂时不可用会怎样
-
-`attachServer()` 会先预检 UDP bind。启动后如果 Socket 创建或 bind 失败，AssistWorker 会通过 `onRuntimeError` 报告，并按 `socketRetryIntervalMs` 重试；本机节点心跳仍会继续执行。
+TCP 进程启动后执行 bind 和 listen，失败时交给 Process 组件的进程异常入口。调用方的托管器决定进程是否重启。UDP 监听绑定失败时，`AssistWorker` 通过 `onRuntimeError` 报告并定期重试。
 
 ## 13. 运行测试
 
@@ -1141,6 +1162,12 @@ composer test
 
 ```bash
 python3 tests/integration/quickstart.py
+```
+
+使用调用方的 `ProcessSupervisor` 独立启动 RPC、调用并正常停机的测试：
+
+```bash
+php tests/integration/registry.php
 ```
 
 ## 项目结构
@@ -1160,7 +1187,7 @@ src/
 第一次读源码，可以从 `src/Rpc.php` 看客户端和服务端如何使用同一个节点管理器，再沿这三条路径阅读：
 
 - 客户端调用从 `RequestBatch` 开始，经 `RequestExecutor` 选节点或重试，由 `TcpTransport` 完成网络收发。
-- 服务端启动由 `SwooleServerAttacher` 挂载进程。请求进入 `RpcTcpProcess` 后先收包和验签，再交给 `ServerRequestHandler` 按路径分发到 Service、Module 和 Action。
+- 从 `Rpc::attachRegistry()` 进入 `Server::attachRegistry()`，查看进程定义如何登记到调用方的注册表。请求进入 `RpcTcpProcess` 后先收包和验签，再交给 `ServerRequestHandler` 按路径分发到 Service、Module 和 Action。
 - 节点发现由 `AssistWorker` 处理。它读取 `TcpProcessHeartbeats` 判断本机服务何时上线，也把远端 UDP 通告写入节点表供客户端查询。
 
 服务端完成 Action 后尝试发送响应并关闭短连接。客户端提前断开造成的发送失败不会触发服务端运行错误回调，Action 已完成的业务操作仍然有效。

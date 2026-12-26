@@ -19,8 +19,8 @@ use EasySwoole\Rpc\Protocol\PayloadSigner;
 use EasySwoole\Rpc\Exception\RpcException;
 use EasySwoole\Rpc\Server\Server;
 use EasySwoole\Rpc\Server\AssistWorker;
-use EasySwoole\Rpc\Server\AssistWorkerConfig;
-use EasySwoole\Rpc\Server\ServerAttachStatus;
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Rpc\Server\RpcTcpProcess;
 use EasySwoole\Rpc\Config\ServerConfig;
 use EasySwoole\Rpc\Config\DiscoveryConfig;
 use EasySwoole\Rpc\Tests\Fixtures\EchoModule;
@@ -143,30 +143,16 @@ final class ServerTest extends TestCase
         $worker = new AssistWorker(
             [],
             new SwooleTableNodeManager(16),
-            new AssistWorkerConfig(nodeName: 'user-rpc-1'),
+            new ServerConfig(nodeName: 'user-rpc-1'),
         );
 
         self::assertSame('rpc-assist-worker.user-rpc-1', $worker->getConfig()->getProcessName());
     }
 
-    public function testAssistWorkerConfigCollectsServerConstraints(): void
-    {
-        $server = new ServerConfig(nodeName: 'user-rpc-1', heartbeatIntervalMs: 3000);
-        $discovery = new DiscoveryConfig(listen: false, broadcast: false);
-        $security = new SecurityConfig(apiKey: 'secret');
-
-        $config = AssistWorkerConfig::fromServer($server, $discovery, $security);
-
-        self::assertSame('user-rpc-1', $config->nodeName);
-        self::assertSame(3000, $config->heartbeatIntervalMs);
-        self::assertSame($discovery, $config->discovery);
-        self::assertSame($security, $config->security);
-    }
-
-    public function testAssistWorkerConfigRejectsInvalidHeartbeatInterval(): void
+    public function testServerConfigRejectsInvalidHeartbeatInterval(): void
     {
         $this->expectException(RpcException::class);
-        new AssistWorkerConfig(heartbeatIntervalMs: 0);
+        new ServerConfig(heartbeatIntervalMs: 0);
     }
 
     public function testServerConfigRejectsExplicitEmptyNodeId(): void
@@ -176,41 +162,29 @@ final class ServerTest extends TestCase
         new ServerConfig(nodeId: '');
     }
 
-    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
-    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
-    public function testClientWithoutServicesOrDiscoveryDoesNotAttachProcesses(): void
+    public function testClientWithoutServicesOrDiscoveryDoesNotRegisterProcesses(): void
     {
-        $host = new class('127.0.0.1', 0) extends \Swoole\Server {
-            public int $attachedProcesses = 0;
-
-            public function addProcess(\Swoole\Process $process): int|false
-            {
-                $this->attachedProcesses++;
-                return parent::addProcess($process);
-            }
-        };
+        $registry = new ProcessRegistry();
         $server = new Server(new SwooleTableNodeManager(16, nodeTtlSeconds: 1));
-        $server->attachServer($host);
+        $server->attachRegistry($registry);
 
-        self::assertTrue($server->hasAttach());
-        self::assertSame(0, $host->attachedProcesses);
+        self::assertSame([], $registry->getProcessList());
     }
 
-    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
-    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
     public function testClientOnlyGatewayDoesNotCheckLocalHeartbeatIntervals(): void
     {
+        $registry = new ProcessRegistry();
         $server = new Server(
             new SwooleTableNodeManager(16, nodeTtlSeconds: 1),
             discoveryConfig: new DiscoveryConfig(broadcast: true),
         );
-        $server->attachServer(new \Swoole\Server('127.0.0.1', 0));
+        $server->attachRegistry($registry);
 
-        self::assertTrue($server->hasAttach());
+        $processes = array_values($registry->getProcessList());
+        self::assertCount(1, $processes);
+        self::assertInstanceOf(AssistWorker::class, $processes[0]);
     }
 
-    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
-    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
     public function testRejectsHeartbeatIntervalThatCanOutliveNodeTtl(): void
     {
         $server = new Server(
@@ -218,15 +192,12 @@ final class ServerTest extends TestCase
             new ServerConfig(heartbeatIntervalMs: 5000),
         );
         $server->registerService(new TestService());
-        $host = new \Swoole\Server('127.0.0.1', 0);
 
         $this->expectException(RpcException::class);
         $this->expectExceptionMessage('greater than the heartbeat interval');
-        $server->attachServer($host);
+        $server->attachRegistry(new ProcessRegistry());
     }
 
-    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
-    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
     public function testRejectsBroadcastIntervalThatCanOutliveNodeTtl(): void
     {
         $server = new Server(
@@ -235,106 +206,74 @@ final class ServerTest extends TestCase
             new DiscoveryConfig(broadcast: true, broadcastIntervalMs: 5000),
         );
         $server->registerService(new TestService());
-        $host = new \Swoole\Server('127.0.0.1', 0);
 
         $this->expectException(RpcException::class);
         $this->expectExceptionMessage('greater than the discovery broadcast interval');
-        $server->attachServer($host);
+        $server->attachRegistry(new ProcessRegistry());
     }
 
-    public function testRejectsRegisteredPortAndAttachesIndependentRpcProcesses(): void
+    public function testRegistersConfiguredTcpPoolAndAssistWorkerWithoutStartingThem(): void
     {
-        $mainPort = random_int(20000, 30000);
-        $rpcPort = $mainPort + 1;
-        $swooleServer = new \Swoole\Server('127.0.0.1', $mainPort, SWOOLE_PROCESS, SWOOLE_SOCK_TCP);
-        $conflictingRpcServer = new Server(
+        $registry = new ProcessRegistry();
+        $server = new Server(
             new SwooleTableNodeManager(16),
-            new ServerConfig(listenAddress: '127.0.0.1', listenPort: $mainPort),
-            new DiscoveryConfig(listen: false, broadcast: false),
+            new ServerConfig(listenAddress: '127.0.0.1', listenPort: 9601, tcpProcessCount: 2),
         );
+        $server->registerService(new TestService());
+        self::assertSame($server, $server->attachRegistry($registry));
 
-        $conflictingRpcServer->registerService(new TestService());
-
-        try {
-            $conflictingRpcServer->attachServer($swooleServer);
-            self::fail('An existing Swoole listener must not be reused implicitly for RPC.');
-        } catch (RpcException $exception) {
-            self::assertStringContainsString('already registered', $exception->getMessage());
+        $processes = array_values($registry->getProcessList());
+        self::assertCount(3, $processes);
+        foreach (array_slice($processes, 0, 2) as $index => $process) {
+            self::assertInstanceOf(RpcTcpProcess::class, $process);
+            self::assertSame('rpc-tcp-' . $index, $process->getConfig()->getProcessName());
+            self::assertSame('127.0.0.1', $process->getConfig()->getHost());
+            self::assertSame(9601, $process->getConfig()->getPort());
+            self::assertTrue($process->getConfig()->isReusePort());
+            // 登记只保存进程定义，原生 Swoole 句柄由调用方托管时再创建。
+            self::assertNull((new \ReflectionProperty(AbstractProcess::class, 'process'))->getValue($process));
         }
-        self::assertSame(ServerAttachStatus::FAILED, $conflictingRpcServer->getAttachStatus());
-        self::assertCount(1, $swooleServer->ports);
+        self::assertInstanceOf(AssistWorker::class, $processes[2]);
+        self::assertSame([], $registry->getProcessInfoList());
+    }
 
-        $errno = 0;
-        $error = '';
-        $occupied = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
-        self::assertIsResource($occupied, $error);
-        $address = stream_socket_get_name($occupied, false);
-        self::assertIsString($address);
-        $udpPort = (int) substr($address, strrpos($address, ':') + 1);
-        $failedRpcServer = new Server(
-            new SwooleTableNodeManager(16),
-            new ServerConfig(listenAddress: '127.0.0.1', listenPort: $rpcPort),
-            new DiscoveryConfig(listen: true, listenAddress: '127.0.0.1', listenPort: $udpPort, broadcast: false),
-        );
-        try {
-            $failedRpcServer->attachServer($swooleServer);
-            self::fail('Unavailable UDP discovery must fail before the RPC listener is created.');
-        } catch (RpcException $exception) {
-            self::assertStringContainsString('Unable to listen on RPC discovery UDP address', $exception->getMessage());
-        } finally {
-            fclose($occupied);
-        }
-        self::assertSame(ServerAttachStatus::FAILED, $failedRpcServer->getAttachStatus());
-        self::assertCount(1, $swooleServer->ports);
-
-        $rpcServer = new Server(
-            new SwooleTableNodeManager(16),
-            new ServerConfig(listenAddress: '127.0.0.1', listenPort: $rpcPort),
-            new DiscoveryConfig(listen: false, broadcast: false),
-        );
-
-        $rpcServer->registerService(new TestService());
-        self::assertFalse($rpcServer->hasAttach());
-        self::assertSame(ServerAttachStatus::PENDING, $rpcServer->getAttachStatus());
-        $rpcServer->attachServer($swooleServer);
-
-        self::assertTrue($rpcServer->hasAttach());
-        self::assertSame(ServerAttachStatus::ATTACHED, $rpcServer->getAttachStatus());
-        self::assertCount(1, $swooleServer->ports);
-        try {
-            $rpcServer->registerService(new WeightedService());
-            self::fail('Services must not be registered after the RPC Server is attached.');
-        } catch (RpcException $exception) {
-            self::assertStringContainsString('cannot be registered after', $exception->getMessage());
-        }
+    public function testServicesCannotBeAddedAfterProcessRegistration(): void
+    {
+        $this->server->attachRegistry(new ProcessRegistry());
 
         $this->expectException(RpcException::class);
-        $rpcServer->attachServer($swooleServer);
+        $this->expectExceptionMessage('cannot be registered after');
+        $this->server->registerService(new WeightedService());
     }
 
-    public function testRejectsUnavailableUdpDiscoveryAddressBeforeWorkerStarts(): void
+    public function testProcessesCannotBeRegisteredTwice(): void
     {
-        $errno = 0;
-        $error = '';
-        $occupied = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
-        self::assertIsResource($occupied, $error);
-        $address = stream_socket_get_name($occupied, false);
-        self::assertIsString($address);
-        $udpPort = (int) substr($address, strrpos($address, ':') + 1);
-        $rpcServer = new Server(
-            new SwooleTableNodeManager(16),
-            new ServerConfig(),
-            new DiscoveryConfig(listen: true, listenAddress: '127.0.0.1', listenPort: $udpPort, broadcast: false),
-        );
+        $registry = new ProcessRegistry();
+        $this->server->attachRegistry($registry);
+        self::assertCount(4, $registry->getProcessList());
 
-        try {
-            $this->expectException(RpcException::class);
-            $this->expectExceptionMessage('Unable to listen on RPC discovery UDP address');
-            $attacher = (new \ReflectionProperty($rpcServer, 'attacher'))->getValue($rpcServer);
-            (new \ReflectionMethod($attacher, 'assertUdpAvailable'))->invoke($attacher);
-        } finally {
-            fclose($occupied);
-        }
+        $this->expectException(RpcException::class);
+        $this->expectExceptionMessage('can only be registered once');
+        $this->server->attachRegistry($registry);
+    }
+
+    public function testRuntimeErrorHandlerMustBeConfiguredBeforeProcessRegistration(): void
+    {
+        $this->server->attachRegistry(new ProcessRegistry());
+
+        $this->expectException(RpcException::class);
+        $this->expectExceptionMessage('before attachRegistry()');
+        $this->server->setOnRuntimeError(static function (string $message): void {});
+    }
+
+    public function testRegistryRejectsRegistrationAfterCallerClosesIt(): void
+    {
+        $registry = new ProcessRegistry();
+        $registry->closeRegistration();
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('registration is closed');
+        $this->server->attachRegistry($registry);
     }
 
     public function testAssistWorkerMarksLocalServicesOfflineDuringShutdown(): void
@@ -348,9 +287,7 @@ final class ServerTest extends TestCase
         $worker = new AssistWorker(
             $server->allServiceNodes(),
             $manager,
-            new AssistWorkerConfig(
-                discovery: new DiscoveryConfig(listen: false, broadcast: false),
-            ),
+            discoveryConfig: new DiscoveryConfig(listen: false, broadcast: false),
         );
         (new \ReflectionMethod($worker, 'onShutDown'))->invoke($worker);
 

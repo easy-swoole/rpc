@@ -17,7 +17,7 @@ final class ServiceRegistry
 
     public function register(AbstractService $service): void
     {
-        if ($this->frozen) { throw new RpcException('Services cannot be registered after RPC Server attachment has started.'); }
+        if ($this->frozen) { throw new RpcException('Services cannot be registered after attachRegistry() has started.'); }
         $name = $service->serviceName();
         if (isset($this->services[$name])) { throw new RpcException(sprintf('Service "%s" is already registered.', $name)); }
         $weight = $service->serviceWeight();
@@ -36,7 +36,7 @@ final class ServiceRegistry
         $this->nodes[$name] = $node;
     }
 
-    // attachServer() 一开始即冻结 Registry，防止 fork 后各进程持有不同服务列表。
+    // 进程登记开始后冻结服务集合，所有子进程使用同一份定义。
     public function freeze(): void { $this->frozen = true; }
     public function find(string $name): ?AbstractService { return $this->services[$name] ?? null; }
     public function node(string $name): ?ServiceNode { return $this->nodes[$name] ?? null; }
